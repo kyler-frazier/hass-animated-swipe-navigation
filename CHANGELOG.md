@@ -6,6 +6,21 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- `drag_limit` and `follow_ms` options.
+
+### Changed
+
+- The view and bubble follow the finger on a spring instead of exactly, and a long drag moves
+  the view less and less, up to `drag_limit`.
+- A fast swipe is one motion: past `swipe_amount` on release, it switches views even if the
+  bubble hadn't caught up, and the slide carries on from where the view was, at its speed.
+- `view_fade` is now the fade at `drag_limit`, and defaults to `0.5`.
+- On a fast swipe the bubble still pops out and lights up before it fades.
+- Past `swipe_amount` the bubble swells a little, slowly at first, up to 120%.
+- Slightly brighter `bubble_active_color` (`#3e4149`) and a slightly bouncier wobble.
+
 ## [0.3.0] - 2026-11-25
 
 ### Changed

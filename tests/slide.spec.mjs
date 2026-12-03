@@ -51,20 +51,23 @@ test.describe("slide between views", () => {
     await openView(page, "/test-default/one");
     await slowDown(page, 0.1);
     const ts = await touchscreen(page);
+    // Both start from where the dragged view was, a few px towards where it goes
     await swipeToNext(ts);
     await expect
       .poll(() => slide(page))
       .toEqual({
-        old: ["0px", "-100%"],
-        new: ["100%", "0%"],
+        old: [expect.stringMatching(/^-\d[\d.]*px$/), "-100%"],
+        new: [expect.stringMatching(/^calc\(100% - \d[\d.]*px\)$/), "0%"],
       });
     await swipeToPrevious(ts);
     await expect
       .poll(() => slide(page))
       .toEqual({
-        old: ["0px", "100%"],
-        new: ["-100%", "0%"],
+        old: [expect.stringMatching(/^\d[\d.]*px$/), "100%"],
+        new: [expect.stringMatching(/^calc\(-100% \+ \d[\d.]*px\)$/), "0%"],
       });
+    const { old, new: next } = await slide(page);
+    expect(next[0]).toBe(`calc(-100% + ${old[0]})`);
     await expect.poll(() => slide(page)).toBe(null);
     await expectView(page, "one");
   });
@@ -75,7 +78,7 @@ test.describe("slide between views", () => {
     await expect.poll(() => scrollTop(page)).toBe(300);
     await slowDown(page, 0.1);
     await swipeToPrevious(await touchscreen(page));
-    await expect.poll(async () => (await slide(page))?.old?.[0]).toBe("0px -300px");
+    await expect.poll(async () => (await slide(page))?.old?.[0]).toMatch(/^\d[\d.]*px -300px$/);
   });
 
   test("the old view keeps its size and is left clean", async ({ page }) => {
@@ -182,11 +185,11 @@ test.describe("slide between views", () => {
         setTimeout(() => select.apply(this, args), 300);
       };
       window.__root = root;
-      window.__slides = 0; // view animations started
+      window.__slides = 0; // views slid in
       const animate = Element.prototype.animate;
-      Element.prototype.animate = function (...args) {
-        if (this.tagName === "HUI-VIEW") window.__slides++;
-        return animate.apply(this, args);
+      Element.prototype.animate = function (keyframes, ...rest) {
+        if (this.tagName === "HUI-VIEW" && keyframes.at(-1).translate === "0%") window.__slides++;
+        return animate.call(this, keyframes, ...rest);
       };
     });
     const ts = await touchscreen(page);
@@ -214,8 +217,8 @@ test.describe("slide between views", () => {
         })),
       );
     expect(await views()).toEqual(Array(3).fill({ style: "", inert: false, animations: 0 }));
-    // One slide from the first view to the second: two views animated
-    expect(await page.evaluate(() => window.__slides)).toBe(2);
+    // One slide: only one view slid in
+    expect(await page.evaluate(() => window.__slides)).toBe(1);
   });
 
   test("a drag held through the view swap moves the new view", async ({ page }) => {
@@ -234,7 +237,16 @@ test.describe("slide between views", () => {
     await ts.swipe([330, Y], [330 - FAR, Y], { step: 40 });
     await ts.down([330, Y]);
     await ts.drag([330, Y], [330 - SHORT, Y]);
-    const dragged = await container(page).evaluate((el) => el.lastElementChild.style.cssText);
+    // Wait for the view to catch up with the finger
+    const style = () => container(page).evaluate((el) => el.lastElementChild.style.cssText);
+    let dragged;
+    await expect
+      .poll(async () => {
+        const before = dragged;
+        dragged = await style();
+        return dragged === before;
+      })
+      .toBe(true);
     expect(dragged).toContain("translateX(-");
     await page.evaluate(() => window.__swapped);
     await expectView(page, "two");
