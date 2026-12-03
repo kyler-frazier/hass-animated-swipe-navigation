@@ -100,3 +100,46 @@ test("a fast swipe let go before the bubble got there still pops it out", async 
   await expect.poll(fill).toBe("rgb(62, 65, 73)"); // bubble_active_color
   await expectView(page, "two");
 });
+
+test("pulled back under the threshold before the bubble notices, it doesn't go", async ({
+  page,
+}) => {
+  await openView(page, "/test-default/one");
+  const ts = await touchscreen(page);
+  await ts.down([380, Y]);
+  await ts.drag([380, Y], [380 - FAR, Y]);
+  await settledShift(page); // the bubble is armed
+  await ts.move([380 - THRESHOLD * 0.5, Y]); // and the spring hasn't seen this yet
+  await ts.up();
+  await page.waitForTimeout(500);
+  expect(new URL(page.url()).pathname).toBe("/test-default/one");
+});
+
+test("a swipe over before the first frame still pops the bubble out", async ({ page }) => {
+  await openView(page, "/test-default/one");
+  // Start, move and lift all in one task, so no frame is drawn in between
+  await container(page).evaluate((root, far) => {
+    const el = root.lastElementChild;
+    const fire = (type, x) => {
+      const t = new Touch({ identifier: 1, target: el, clientX: x, clientY: 600 });
+      const touches = type === "touchend" ? [] : [t];
+      el.dispatchEvent(
+        new TouchEvent(type, {
+          touches,
+          targetTouches: touches,
+          changedTouches: [t],
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+        }),
+      );
+    };
+    fire("touchstart", 380);
+    fire("touchmove", 360);
+    fire("touchmove", 380 - far);
+    fire("touchend", 380 - far);
+  }, FAR);
+  const fill = () => page.evaluate(() => document.querySelector(".asn-bubble path").style.fill);
+  await expect.poll(fill).toBe("rgb(62, 65, 73)"); // bubble_active_color
+  await expectView(page, "two");
+});

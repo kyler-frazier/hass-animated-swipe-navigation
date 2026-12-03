@@ -84,7 +84,8 @@ const VERSION = "0.0.0-dev"; // replaced by the release workflow
   let g = null; // current gesture
   let ui = null;
   let slide = null; // running slide between views
-  let stopSwap = null; // stops waiting for the last navigation's view swap
+  let stopSwap = null; // stops waiting for the last navigation's view swap, ending its exit
+  let pendingExit = null; // the old view's exit, until Home Assistant swaps views
   let anim = 0; // rAF id of the release animation
   let follow = null;
   let popId = 0; // lets a new bubble invalidate a stale fade-out
@@ -381,6 +382,7 @@ const VERSION = "0.0.0-dev"; // replaced by the release workflow
   };
 
   const endExit = (exit) => {
+    exit.ended = true;
     exit.anim.cancel();
   };
 
@@ -453,21 +455,30 @@ const VERSION = "0.0.0-dev"; // replaced by the release workflow
         const view = viewEl(panel);
         if (!view || view === old) return;
         stop();
-        if (!g?.mode) return slideViews(container, s, old, view, place, scrolled, exit);
-        // The next drag is already under way: hand it the new view, where the drag is
+        if (!g?.mode && !exit.ended)
+          return slideViews(container, s, old, view, place, scrolled, exit);
+        // A later drag took the old view over: hand the new view whatever it was doing
         endExit(exit);
         const { transform, opacity } = old.style;
         clearStyles(old);
-        Object.assign(view.style, { transform, opacity });
+        if (g?.mode || follow?.view === old) Object.assign(view.style, { transform, opacity });
         if (follow?.view === old) follow.view = view;
-        g.view = view;
+        if (g?.mode) g.view = view;
+        else if (!follow) container.style.overflow = "";
       });
       const stop = () => {
         observer.disconnect();
         clearTimeout(timer);
-        if (stopSwap === stop) stopSwap = null;
+        if (stopSwap === supersede) stopSwap = null;
+        if (pendingExit === exit) pendingExit = null;
       };
-      stopSwap = stop;
+      // A newer navigation: the old view may be cached and shown again, so drop its exit
+      const supersede = () => {
+        stop();
+        endExit(exit);
+      };
+      stopSwap = supersede;
+      pendingExit = exit;
       // No swap if, say, the next swipe already went back
       const timer = setTimeout(() => {
         stop();
@@ -490,8 +501,9 @@ const VERSION = "0.0.0-dev"; // replaced by the release workflow
   const release = (cancel = false) => {
     if (!g) return;
     const { panel, view, container, s, by, target, f } = g;
-    // A fast swipe can end with the finger past the threshold before the spring gets there
-    const going = target && (g.armed || g.reach >= 1) && !cancel;
+    // From where the finger is, not the lagging spring: a fast swipe can end past the
+    // threshold before the spring gets there, or pulled back before it notices
+    const going = target && !cancel && g.reach >= (g.armed ? 0.97 : 1);
     if (going && !g.armed && g.opt.haptics) navigator.vibrate?.(8);
     const p = bub?.p ?? 0;
     let motion = { x: 0, v: 0 };
@@ -515,17 +527,19 @@ const VERSION = "0.0.0-dev"; // replaced by the release workflow
     g.unlisten?.();
     g = null;
     if (going) navigate(panel, target, s, view, container, motion);
-    if (!target || !ui || !bub?.drawn) {
+    if (!target || !ui || !bub || !(bub.drawn || going)) {
       if (ui) hide();
       return;
     }
     if (going && bub.armedAt == null) {
       // Let go before the bubble got there: it pops out quickly, then wobbles and fades
       const me = bub;
+      if (!me.drawn) Object.assign(me, { p: 0, s, by, drawn: true }); // not a frame drawn yet
       const p0 = me.p;
-      const t0 = performance.now();
+      let t0; // frame times, which can run on a different clock to performance.now()
       const step = (now) => {
         if (bub !== me) return; // a newer swipe took over
+        t0 ??= now;
         const k = clamp01((now - t0) / FINISH_MS);
         me.p = p0 + (1 - p0) * (1 - (1 - k) * (1 - k));
         if (k < 1) {
@@ -549,11 +563,14 @@ const VERSION = "0.0.0-dev"; // replaced by the release workflow
       fadeOut(left);
       return;
     }
-    const t0 = performance.now();
-    const g0 = bub.grow ?? 1;
+    let t0;
+    const me = bub;
+    const g0 = me.grow ?? 1;
     const step = (now) => {
+      if (bub !== me) return; // a newer swipe took over
+      t0 ??= now;
       const k = clamp01((now - t0) / 260);
-      bub.grow = 1 + (g0 - 1) * (1 - k);
+      me.grow = 1 + (g0 - 1) * (1 - k);
       render(p * (1 - k) * (1 - k), s, by);
       anim = k < 1 ? requestAnimationFrame(step) : (hide(), 0);
     };
@@ -665,6 +682,8 @@ const VERSION = "0.0.0-dev"; // replaced by the release workflow
       }
       g.mode = "h";
       slide?.finish(); // a new swipe doesn't wait for the last one's slide
+      // Before the swap: the old view follows this drag instead of sliding on
+      if (pendingExit) endExit(pendingExit);
       g.view = viewEl(g.panel);
       g.container = g.view?.parentElement;
       // Still springing back from the last swipe: carry on from there, no jump
