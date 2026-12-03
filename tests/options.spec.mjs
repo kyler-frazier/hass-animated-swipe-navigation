@@ -32,7 +32,10 @@ test("every color and opacity option is applied", async ({ page }) => {
   expect(idle.opacity).toBe("0.5");
   expect(idle.bubble).toBe("rgb(10, 20, 30)");
   expect(idle.icon).toBe("rgb(70, 80, 90)");
-  expect(Number(idle.viewOpacity)).toBeCloseTo(0.75, 1); // half pull, view_fade 0.5
+  // view_fade 0.5: half the opacity is gone at the drag limit (30% of the screen)
+  const limit = 412 * 0.3;
+  const shift = limit * (1 - Math.exp(-(THRESHOLD * 0.5) / limit));
+  expect(Number(idle.viewOpacity)).toBeCloseTo(1 - 0.5 * (shift / limit), 2);
 
   await ts.drag([330 - THRESHOLD * 0.5, Y], [330 - FAR, Y]);
   await page.waitForTimeout(300);

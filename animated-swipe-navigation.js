@@ -30,12 +30,13 @@ const VERSION = "0.0.0-dev"; // replaced by the release workflow
     bubble_active_color: "#383b42",
     icon_color: "#b4b7bf",
     icon_active_color: "rgba(255, 255, 255, .85)",
-    view_fade: 0.2, // opacity the view loses at full pull
+    view_fade: 0.5, // opacity the view loses at the drag limit
+    drag_limit: 30, // % of screen width the view can be dragged, at most
+    follow_ms: 25, // how closely the view and bubble follow the finger (spring time constant)
   };
 
-  const SLIDE_MS = 300; // slide from the old view to the new one
+  const SLIDE_TAU = 45; // ms; spring time constant of the slide after release, and of the way back
   const SWAP_TIMEOUT_MS = 500; // longest wait for Home Assistant to show the new view
-  const MAX_SHIFT = 28; // px
   const Y_FOLLOW = 0.25; // share of the finger's vertical movement the bubble follows
   const R = 28; // ball radius
   const GAP = 14; // ball's distance from the wall once out
@@ -82,11 +83,44 @@ const VERSION = "0.0.0-dev"; // replaced by the release workflow
   let slide = null; // running slide between views
   let stopSwap = null; // stops waiting for the last navigation's view swap
   let anim = 0; // rAF id of the release animation
+  let follow = null;
   let popId = 0; // lets a new bubble invalidate a stale fade-out
   // Bubble state, kept separate from the gesture so animations can finish after release
   let bub = null;
 
   const clamp01 = (v) => Math.min(Math.max(v, 0), 1);
+
+  // Critically damped spring: x moving at v heads for `to`; returns both after dt seconds.
+  // Exact for any dt, so a slow frame can't make it overshoot.
+  const springStep = (x, v, to, tau, dt) => {
+    if (tau <= 0) return [to, 0];
+    const w = 1000 / tau;
+    const e = x - to;
+    const c = v + w * e;
+    const k = Math.exp(-w * dt);
+    return [to + (e + c * dt) * k, (v - w * c * dt) * k];
+  };
+
+  // The same spring from x (px, moving at v px/s) to `to`, as animation timing, so the slide
+  // runs off the main thread while Home Assistant builds the new view
+  const springTiming = (x, v, to, tau) => {
+    const w = 1000 / tau;
+    const d = to - x;
+    const u = d ? v / d : 0;
+    const left = (t) => (1 + (w - u) * t) * Math.exp(-w * t); // share of d still to go
+    let end = 0.05;
+    while ((1 + Math.abs(w - u) * end) * Math.exp(-w * end) * Math.abs(d) > 0.5) end += 0.01;
+    const n = 30;
+    const at = Array.from({ length: n + 1 }, (_, i) =>
+      i === n ? 1 : +Math.min(1, 1 - left((end * i) / n)).toFixed(4),
+    );
+    return { duration: end * 1000, easing: `linear(${at.join(", ")})` };
+  };
+
+  // How far the view moves for a pull of `along` px: with the finger at first, then less and
+  // less, never past `limit`. The derivative scales speeds.
+  const dragShift = (along, limit) => limit * (1 - Math.exp(-along / limit));
+  const dragRate = (along, limit) => Math.exp(-along / limit);
 
   const findPanel = (path) =>
     path.find((el) => el.tagName === "HA-PANEL-LOVELACE") ||
@@ -341,6 +375,10 @@ const VERSION = "0.0.0-dev"; // replaced by the release workflow
     else render(me.p, me.s, me.by, 1); // round again
   };
 
+  const endExit = (exit) => {
+    exit.anim.cancel();
+  };
+
   // HA caches views, so an old view comes back later. Leaves HA's own inline styles alone.
   const clearStyles = (view) => {
     for (const p of "transition transform opacity position top left width height".split(" "))
@@ -350,7 +388,8 @@ const VERSION = "0.0.0-dev"; // replaced by the release workflow
   // Slides the old view out and the new one in, below the header, which stays put.
   // Home Assistant only ever removes the container's last child, so the old view can
   // stay in front of the new one in the DOM until it's gone from the screen.
-  const slideViews = (container, s, old, view, place, scrolled) => {
+  // exit: the old view's slide, started on release; the new view joins it, in step
+  const slideViews = (container, s, old, view, place, scrolled, exit) => {
     Object.assign(old.style, { position: "absolute", ...place });
     view.before(old);
     container.style.overflow = "clip";
@@ -368,21 +407,35 @@ const VERSION = "0.0.0-dev"; // replaced by the release workflow
     });
     // Navigating scrolls the page; the old view stays where it was on screen
     const y = `${window.scrollY - scrolled}px`;
-    const run = (el, from, to) =>
-      el.animate([{ translate: from }, { translate: to }], {
-        duration: SLIDE_MS,
-        easing: "cubic-bezier(.3,.4,.2,1)",
-        fill: "both",
-      });
-    const anims = [run(old, `0px ${y}`, `${s * 100}% ${y}`), run(view, `${-s * 100}%`, "0%")];
-    anims[1].onfinish = me.finish;
+    exit.anim.effect.setKeyframes([
+      { translate: `${exit.x}px ${y}` },
+      { translate: `${s * 100}% ${y}` },
+    ]);
+    const next = view.animate(
+      [{ translate: `calc(${exit.x}px + ${-s * 100}%)` }, { translate: "0%" }],
+      { duration: exit.duration, easing: exit.easing, fill: "both" },
+    );
+    next.startTime = exit.anim.startTime; // late if Home Assistant was slow: it catches up
+    const anims = [exit.anim, next];
+    next.onfinish = me.finish;
   };
 
   // The URL changes right away so a quick follow-up swipe starts from the new view
   // container: where the old view was when the drag began; Home Assistant may have removed it since
-  const navigate = (panel, target, s, old, container) => {
+  // motion: where the old view is (x px) and how fast it's moving (v px/s) on release
+  const navigate = (panel, target, s, old, container, motion) => {
     stopSwap?.(); // a newer navigation takes over the old view
     if (old && old.parentElement === container && !reducedMotion?.matches) {
+      // The old view slides out right away, at the speed it was moving
+      const to = s * old.offsetWidth;
+      const exit = { x: motion.x, ...springTiming(motion.x, motion.v, to, SLIDE_TAU) };
+      old.style.transform = "";
+      exit.anim = old.animate([{ translate: `${exit.x}px` }, { translate: `${s * 100}%` }], {
+        duration: exit.duration,
+        easing: exit.easing,
+        fill: "both",
+      });
+      exit.anim.startTime = document.timeline.currentTime;
       const place = {
         top: `${old.offsetTop}px`,
         left: `${old.offsetLeft}px`,
@@ -395,11 +448,13 @@ const VERSION = "0.0.0-dev"; // replaced by the release workflow
         const view = viewEl(panel);
         if (!view || view === old) return;
         stop();
-        if (!g?.mode) return slideViews(container, s, old, view, place, scrolled);
+        if (!g?.mode) return slideViews(container, s, old, view, place, scrolled, exit);
         // The next drag is already under way: hand it the new view, where the drag is
+        endExit(exit);
         const { transform, opacity } = old.style;
         clearStyles(old);
         Object.assign(view.style, { transform, opacity });
+        if (follow?.view === old) follow.view = view;
         g.view = view;
       });
       const stop = () => {
@@ -411,6 +466,7 @@ const VERSION = "0.0.0-dev"; // replaced by the release workflow
       // No swap if, say, the next swipe already went back
       const timer = setTimeout(() => {
         stop();
+        endExit(exit);
         if (g?.mode && g.view === old) return; // being dragged again
         clearStyles(old);
         container.style.overflow = "";
@@ -428,21 +484,32 @@ const VERSION = "0.0.0-dev"; // replaced by the release workflow
   // cancel: gesture aborted by the system, so no navigation happens
   const release = (cancel = false) => {
     if (!g) return;
-    const { panel, view, container, p, s, by, armed, target } = g;
-    const going = target && armed && !cancel;
-    if (view && !going) {
-      view.style.transition = "transform .22s ease-out, opacity .22s ease-out";
-      view.style.transform = "";
-      view.style.opacity = "";
-      setTimeout(() => {
-        view.style.transition = "";
+    const { panel, view, container, s, by, target, f } = g;
+    // A fast swipe can end with the finger past the threshold before the spring gets there
+    const going = target && (g.armed || g.reach >= 1) && !cancel;
+    if (going && !g.armed && g.opt.haptics) navigator.vibrate?.(8);
+    const p = bub?.p ?? 0;
+    let motion = { x: 0, v: 0 };
+    if (f && going) {
+      // The slide takes over from the spring, at its speed
+      cancelAnimationFrame(f.raf);
+      follow = null;
+      const along = Math.max(0, f.x * s);
+      motion = { x: s * dragShift(along, f.limit), v: along ? dragRate(along, f.limit) * f.v : 0 };
+    } else if (f) {
+      // Back where it was, on the same spring
+      f.to = 0;
+      f.tau = reducedMotion?.matches ? 0 : SLIDE_TAU;
+      f.done = () => {
+        if (f.view) f.view.style.transform = f.view.style.opacity = "";
         // A pending view swap (stopSwap) or slide unclips the page itself
-        if (!g?.mode && !slide && !stopSwap) container.style.overflow = "";
-      }, 250);
+        if (!g?.mode && !slide && !stopSwap && container) container.style.overflow = "";
+      };
+      kick();
     }
     g.unlisten?.();
     g = null;
-    if (going) navigate(panel, target, s, view, container);
+    if (going) navigate(panel, target, s, view, container, motion);
     if (!target || !ui || !bub?.drawn) {
       if (ui) hide();
       return;
@@ -565,6 +632,16 @@ const VERSION = "0.0.0-dev"; // replaced by the release workflow
       slide?.finish(); // a new swipe doesn't wait for the last one's slide
       g.view = viewEl(g.panel);
       g.container = g.view?.parentElement;
+      // Still springing back from the last swipe: carry on from there, no jump
+      if (follow && follow.view !== g.view) settle();
+      follow ||= { view: g.view, x: 0, v: 0, raf: 0 };
+      Object.assign(follow, {
+        done: null,
+        tau: reducedMotion?.matches ? 0 : g.opt.follow_ms,
+        limit: (screen.width * g.opt.drag_limit) / 100,
+        threshold: (screen.width * g.opt.swipe_amount) / 100,
+      });
+      g.f = follow;
       // Shifting right would overflow the page (scrollbar + jitter); clip it
       if (g.container) g.container.style.overflowX = "clip";
       setDirection(dx > 0);
@@ -574,24 +651,60 @@ const VERSION = "0.0.0-dev"; // replaced by the release workflow
     }
     if (e.cancelable) e.preventDefault(); // no vertical scrolling during a horizontal drag
 
-    const along = Math.max(0, dx * g.s);
-    const p = Math.min(along / ((screen.width * g.opt.swipe_amount) / 100), 1);
-    g.p = p;
-
-    if (g.view && !reducedMotion?.matches) {
-      // At an edge with nowhere to go: tiny rubber-band only
-      const shift = g.target ? MAX_SHIFT * p : Math.min(along * 0.05, 8);
-      g.view.style.transition = "";
-      g.view.style.transform = `translateX(${g.s * shift}px)`;
-      g.view.style.opacity = g.target ? String(1 - g.opt.view_fade * p) : "";
-    }
-    if (!g.target) return;
-
+    const f = g.f;
+    Object.assign(f, { to: dx, s: g.s, target: !!g.target, fade: g.opt.view_fade });
+    g.reach = Math.max(0, dx * g.s) / f.threshold; // where the finger is, 1 = threshold
     // Above the finger so it isn't hidden under it
     const fy = g.y - 2 * R + Y_FOLLOW * (t.clientY - g.y);
     const margin = 5 * R;
     g.by = Math.min(Math.max(fy, margin), window.innerHeight - margin);
+    kick();
+  };
+
+  // Moves the view (and, mid-gesture, the bubble) to where the spring is
+  const drawFollow = (f) => {
+    const along = Math.max(0, f.x * f.s);
+    if (f.view && !reducedMotion?.matches) {
+      // At an edge with nowhere to go: tiny rubber-band only
+      const shift = f.target ? dragShift(along, f.limit) : Math.min(along * 0.05, 8);
+      f.view.style.transform = `translateX(${f.s * shift}px)`;
+      f.view.style.opacity = f.target ? String(1 - f.fade * (shift / f.limit)) : "";
+    }
+    if (g?.f === f && g.target) pull(Math.min(along / f.threshold, 1));
+  };
+
+  const followTick = (now) => {
+    const f = follow;
+    if (!f) return;
+    const dt = Math.min(Math.max(0, now - f.t) / 1000, 0.1);
+    f.t = Math.max(f.t, now);
+    [f.x, f.v] = springStep(f.x, f.v, f.to, f.tau, dt);
+    const rest = Math.abs(f.x - f.to) < 0.1 && Math.abs(f.v) < 5;
+    if (rest) [f.x, f.v] = [f.to, 0];
+    drawFollow(f);
+    f.raf = rest ? 0 : requestAnimationFrame(followTick);
+    if (rest && f.done) settle();
+  };
+
+  const kick = () => {
+    if (!follow || follow.raf) return;
+    // Frame timestamps use the animation clock, which dev tools can slow down
+    follow.t = document.timeline.currentTime;
+    follow.raf = requestAnimationFrame(followTick);
+  };
+
+  // Ends a spring that's taking the view back, at once
+  const settle = () => {
+    const f = follow;
+    follow = null;
+    cancelAnimationFrame(f.raf);
+    f.done?.();
+  };
+
+  // The bubble at pull p (0..1), and whether letting go now switches views
+  const pull = (p) => {
     // Small hysteresis so the neck doesn't flicker on/off right at the threshold
+    g.p = p;
     const armed = g.armed ? p >= 0.97 : p >= 1;
     const changed = armed !== !!g.armed;
     g.armed = armed;
