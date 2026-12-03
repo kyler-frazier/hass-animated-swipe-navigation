@@ -27,7 +27,7 @@ const VERSION = "0.0.0-dev"; // replaced by the release workflow
     haptics: true,
     opacity: 0.75,
     bubble_color: "#272a2f",
-    bubble_active_color: "#383b42",
+    bubble_active_color: "#3e4149",
     icon_color: "#b4b7bf",
     icon_active_color: "rgba(255, 255, 255, .85)",
     view_fade: 0.5, // opacity the view loses at the drag limit
@@ -49,6 +49,9 @@ const VERSION = "0.0.0-dev"; // replaced by the release workflow
   const STRETCH = 1.2; // ball's width at full tension, x its height shrinks by
   const BOUNCE_MS = 440;
   const BOUNCE = [135, 210]; // ball wobble after the snap: decay time, period (ms)
+  const BOUNCE_AMP = 1.1; // wobble size, x the stretch at the threshold
+  const GROW = 0.2; // the ball grows by up to this much when pulled past the threshold
+  const FINISH_MS = 90; // a fast swipe let go short of the bubble: it pops out over this
   const MELT = 12; // shapes closer than this melt together (px)
   const GRID = 3; // outline is traced on a grid this fine (px)
   const FLICK_MS = 50; // swipes that snap sooner never show water
@@ -292,7 +295,7 @@ const VERSION = "0.0.0-dev"; // replaced by the release workflow
     const boxLeft = s > 0 ? -WALL : window.innerWidth - BOX_W + WALL;
     const wallX = s > 0 ? WALL : BOX_W - WALL;
     box.style.translate = `${boxLeft}px ${by - BOX_H / 2}px`;
-    const cx = -R + (2 * R + GAP) * p;
+    const cx = -R + (2 * R + GAP + R * ((bub?.grow ?? 1) - 1)) * p; // a bigger ball sits further out
     // The neck stays attached until the threshold, so the snap is what sets off the bounce
     const [aMax, aEnd] = MOUND_W;
     const w = waterP(p);
@@ -309,14 +312,16 @@ const VERSION = "0.0.0-dev"; // replaced by the release workflow
         : since < BOUNCE_MS
           ? 1 +
             (STRETCH - 1) *
+              BOUNCE_AMP *
               Math.exp(-since / BOUNCE[0]) *
               Math.cos((2 * Math.PI * since) / BOUNCE[1])
           : 1;
     const sy = 1 / sx;
     // In the wall's frame: x points away from the wall. The wall itself starts 8px behind
     // the screen edge, so the mound flares into it like a bell curve.
-    const rx = R * sx;
-    const ry = R * sy;
+    const grow = bub?.grow ?? 1;
+    const rx = R * grow * sx;
+    const ry = R * grow * sy;
     const field = (x, y) => melt(melt(x + 8, ellipse(x, y, a, b)), ellipse(x - cx, y, rx, ry));
     const reach = Math.max(a, cx + rx) + MELT;
     const tall = Math.max(b, ry) + MELT;
@@ -328,7 +333,7 @@ const VERSION = "0.0.0-dev"; // replaced by the release workflow
     }
     shape.setAttribute("transform", `translate(${wallX} ${BOX_H / 2}) scale(${s} 1)`);
     // Positions use the `translate` property so the fade's animations don't clash
-    const iconScale = 0.5 + 0.5 * clamp01((p - 0.3) / 0.6);
+    const iconScale = (0.5 + 0.5 * clamp01((p - 0.3) / 0.6)) * (bub?.grow ?? 1);
     icon.style.opacity = String(clamp01((p - 0.35) / 0.4) * (bub?.opt.opacity ?? 1));
     icon.style.translate = `${boxLeft + wallX + s * cx - 13}px ${by - 13}px`;
     icon.style.transform = `scale(${iconScale * (1 + (sx - 1) / 2)}, ${iconScale * (1 + (sy - 1) / 2)})`;
@@ -514,32 +519,62 @@ const VERSION = "0.0.0-dev"; // replaced by the release workflow
       if (ui) hide();
       return;
     }
+    if (going && bub.armedAt == null) {
+      // Let go before the bubble got there: it pops out quickly, then wobbles and fades
+      const me = bub;
+      const p0 = me.p;
+      const t0 = performance.now();
+      const step = (now) => {
+        if (bub !== me) return; // a newer swipe took over
+        const k = clamp01((now - t0) / FINISH_MS);
+        me.p = p0 + (1 - p0) * (1 - (1 - k) * (1 - k));
+        if (k < 1) {
+          render(me.p, me.s, me.by);
+          anim = requestAnimationFrame(step);
+          return;
+        }
+        setArmed(true);
+        me.armedAt = performance.now();
+        me.noWall = me.armedAt - me.shownAt < FLICK_MS;
+        snapTick(me);
+        fadeOut(BOUNCE_MS);
+      };
+      anim = requestAnimationFrame(step);
+      return;
+    }
     if (going) {
       // End the fade after the jiggle; snapTick keeps draining the neck meanwhile
       const left =
         bub.armedAt != null ? Math.max(0, bub.armedAt + BOUNCE_MS - performance.now()) : 0;
-      const o = {
-        duration: 240,
-        delay: Math.max(0, left - 180),
-        easing: "ease-in",
-        fill: "forwards",
-      };
-      const id = ++popId;
-      ui.box.animate([{ opacity: 0 }], o); // from whatever opacity it's at
-      ui.icon.animate([{ opacity: 0 }], o).onfinish = () => {
-        if (id !== popId) return; // a newer bubble took over
-        stopAnimations();
-        hide();
-      };
+      fadeOut(left);
       return;
     }
     const t0 = performance.now();
+    const g0 = bub.grow ?? 1;
     const step = (now) => {
       const k = clamp01((now - t0) / 260);
+      bub.grow = 1 + (g0 - 1) * (1 - k);
       render(p * (1 - k) * (1 - k), s, by);
       anim = k < 1 ? requestAnimationFrame(step) : (hide(), 0);
     };
     anim = requestAnimationFrame(step);
+  };
+
+  // Fades the bubble out, ending `left` ms from now (after its wobble)
+  const fadeOut = (left) => {
+    const o = {
+      duration: 240,
+      delay: Math.max(0, left - 180),
+      easing: "ease-in",
+      fill: "forwards",
+    };
+    const id = ++popId;
+    ui.box.animate([{ opacity: 0 }], o); // from whatever opacity it's at
+    ui.icon.animate([{ opacity: 0 }], o).onfinish = () => {
+      if (id !== popId) return; // a newer bubble took over
+      stopAnimations();
+      hide();
+    };
   };
 
   const setDirection = (fingerRight) => {
@@ -670,7 +705,13 @@ const VERSION = "0.0.0-dev"; // replaced by the release workflow
       f.view.style.transform = `translateX(${f.s * shift}px)`;
       f.view.style.opacity = f.target ? String(1 - f.fade * (shift / f.limit)) : "";
     }
-    if (g?.f === f && g.target) pull(Math.min(along / f.threshold, 1));
+    if (g?.f === f && g.target) {
+      // Past the threshold the ball swells a little, less and less, like the view's drag
+      const past = Math.max(0, along - f.threshold);
+      // S-curve: barely any swell at first, then faster, then levelling off at GROW
+      if (bub) bub.grow = 1 + GROW * (1 - Math.exp(-((past / (f.limit / 2)) ** 2)));
+      pull(Math.min(along / f.threshold, 1));
+    }
   };
 
   const followTick = (now) => {

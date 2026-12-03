@@ -76,7 +76,7 @@ All options are optional.
 | `haptics`             | `true`                     | Short vibration when the swipe will switch views (where supported, e.g. Android).                                            |
 | `opacity`             | `0.75`                     | Opacity of the whole bubble, from 0 to 1.                                                                                    |
 | `bubble_color`        | `#272a2f`                  | Bubble color while dragging.                                                                                                 |
-| `bubble_active_color` | `#383b42`                  | Bubble color once letting go will switch views. Any CSS color, e.g. `var(--primary-color)`.                                  |
+| `bubble_active_color` | `#3e4149`                  | Bubble color once letting go will switch views. Any CSS color, e.g. `var(--primary-color)`.                                  |
 | `icon_color`          | `#b4b7bf`                  | Icon color while dragging.                                                                                                   |
 | `icon_active_color`   | `rgba(255, 255, 255, .85)` | Icon color once letting go will switch views.                                                                                |
 | `view_fade`           | `0.5`                      | How much the current view fades at the drag limit, from 0 (none) to 1.                                                       |

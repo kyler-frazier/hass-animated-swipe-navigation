@@ -58,3 +58,45 @@ test("a fast swipe goes on release, from where the view had got to", async ({ pa
   expect(x).toBeLessThan(0);
   expect(x).toBeGreaterThan(-shiftFor(THRESHOLD)); // short of where the finger let go
 });
+
+/** The icon's scale, which follows the ball's size once its wobble is over. */
+const iconScale = (page) =>
+  page.evaluate(() => {
+    const m = document.querySelector(".asn-icon").style.transform.match(/scale\(([\d.]+)/);
+    return Number(m[1]);
+  });
+
+test("past the threshold the ball swells a little, at most 20%", async ({ page }) => {
+  await openView(page, "/test-default/one");
+  const ts = await touchscreen(page);
+  await ts.down([380, Y]);
+  await ts.drag([380, Y], [380 - THRESHOLD - 10, Y]);
+  await settledShift(page);
+  await page.waitForTimeout(500); // past the wobble
+  const near = await iconScale(page);
+  await ts.drag([380 - THRESHOLD - 10, Y], [380 - 360, Y]);
+  await settledShift(page);
+  const far = await iconScale(page);
+  expect(near).toBeGreaterThan(1);
+  expect(near).toBeLessThan(1.05);
+  expect(far).toBeGreaterThan(1.15);
+  expect(far).toBeLessThanOrEqual(1.2);
+  await ts.up();
+});
+
+test("a fast swipe let go before the bubble got there still pops it out", async ({ page }) => {
+  await openView(page, "/test-default/one");
+  // Slow the view's catch-up, so the bubble is still short of the threshold on release
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Animation.enable");
+  await cdp.send("Animation.setPlaybackRate", { playbackRate: 0.1 });
+  // the colour set, not the computed one: the fill transition runs on the slowed clock
+  const fill = () => page.evaluate(() => document.querySelector(".asn-bubble path").style.fill);
+  const ts = await touchscreen(page);
+  await ts.down([330, Y]);
+  await ts.drag([330, Y], [330 - FAR, Y], { step: 40 });
+  expect(await fill()).toBe("rgb(39, 42, 47)"); // bubble_color: not there yet
+  await ts.up();
+  await expect.poll(fill).toBe("rgb(62, 65, 73)"); // bubble_active_color
+  await expectView(page, "two");
+});
