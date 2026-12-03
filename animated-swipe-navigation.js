@@ -511,8 +511,8 @@ const VERSION = "0.0.0-dev"; // replaced by the release workflow
       // The slide takes over from the spring, at its speed
       cancelAnimationFrame(f.raf);
       follow = null;
-      const along = Math.max(0, f.x * s);
-      motion = { x: s * dragShift(along, f.limit), v: along ? dragRate(along, f.limit) * f.v : 0 };
+      const d = Math.abs(f.x); // may still be on the other side, just after a reversal
+      motion = { x: Math.sign(f.x) * dragShift(d, f.limit), v: d ? dragRate(d, f.limit) * f.v : 0 };
     } else if (f) {
       // Back where it was, on the same spring
       f.to = 0;
@@ -719,9 +719,11 @@ const VERSION = "0.0.0-dev"; // replaced by the release workflow
   const drawFollow = (f) => {
     const along = Math.max(0, f.x * f.s);
     if (f.view && !reducedMotion?.matches) {
+      // On the spring's own side, so a reversal crosses over smoothly.
       // At an edge with nowhere to go: tiny rubber-band only
-      const shift = f.target ? dragShift(along, f.limit) : Math.min(along * 0.05, 8);
-      f.view.style.transform = `translateX(${f.s * shift}px)`;
+      const d = Math.abs(f.x);
+      const shift = f.target ? dragShift(d, f.limit) : Math.min(d * 0.05, 8);
+      f.view.style.transform = `translateX(${Math.sign(f.x) * shift}px)`;
       f.view.style.opacity = f.target ? String(1 - f.fade * (shift / f.limit)) : "";
     }
     if (g?.f === f && g.target) {

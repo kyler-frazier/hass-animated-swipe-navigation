@@ -143,3 +143,24 @@ test("a swipe over before the first frame still pops the bubble out", async ({ p
   await expect.poll(fill).toBe("rgb(62, 65, 73)"); // bubble_active_color
   await expectView(page, "two");
 });
+
+test("reversing past the start, the view crosses over instead of jumping", async ({ page }) => {
+  await openView(page, "/test-default/one");
+  const ts = await touchscreen(page);
+  await ts.down([200, Y]);
+  await ts.drag([200, Y], [100, Y]);
+  await settledShift(page);
+  await ts.move([230, Y]); // past the start in one move
+  // The next frame: the spring has only just started back
+  const shift = await container(page).evaluate(
+    (el) =>
+      new Promise((done) =>
+        requestAnimationFrame(() => {
+          const m = el.lastElementChild.style.transform.match(/translateX\((-?[\d.]+)px\)/);
+          done(Number(m[1]));
+        }),
+      ),
+  );
+  expect(shift).toBeLessThan(-10);
+  await ts.up();
+});
